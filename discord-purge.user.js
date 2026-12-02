@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Purge – Discord message cleaner
 // @namespace    local.purge
-// @version      1.1.0
-// @description  Delete your own Discord messages by date range (calendar), keywords, or a vulgar-word list, with rate-limit-safe pacing.
+// @version      2.0.0
+// @description  Delete your own Discord messages by date range (calendar), keywords, or a vulgar-word list. Newest first by default, keeps going until the range is empty, rate-limit-safe pacing.
 // @match        https://discord.com/*
 // @run-at       document-idle
+// @noframes
 // @grant        none
 // ==/UserScript==
 
@@ -16,7 +17,12 @@
    * ------------------------------------------------------------------ */
   const API = 'https://discord.com/api/v9';
   const DISCORD_EPOCH = 1420070400000n;
+  const PAGE = 25;          // Discord's search returns 25 results per page
+  const MAX_PASSES = 6;     // safety cap on double-check passes after the first sweep
+  const SETTLE_MS = 45000;  // pause before a double-check so Discord's search index can catch up
   const isDeletableType = (t) => t === 0 || (t >= 6 && t <= 21); // same rule Undiscord uses
+  // Discord error codes that just mean "can't delete this one" (archived thread, no access, system message...)
+  const BENIGN_CODES = new Set([10003, 10008, 50001, 50013, 50021, 50083]);
   const SPEEDS = {
     safe:   { del: [2200, 4200], search: [2500, 4000], breakEvery: 20, breakMs: [10000, 20000] },
     normal: { del: [1200, 2400], search: [1800, 3000], breakEvery: 30, breakMs: [8000, 15000] },
@@ -103,14 +109,89 @@
   /* ------------------------------------------------------------------ *
    *  Helpers
    * ------------------------------------------------------------------ */
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rand = (a, b) => Math.floor(a + Math.random() * (b - a));
-  const toSnowflake = (ms) => ((BigInt(ms) - DISCORD_EPOCH) << 22n).toString();
+  const snow = (ms) => { const d = BigInt(Math.trunc(ms)) - DISCORD_EPOCH; return d > 0n ? d << 22n : 0n; };
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const fmt = (d) => d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  const secs = (ms) => `${Math.round(ms / 1000)}s`;
+  const fmtDur = (ms) => {
+    const s = Math.max(0, Math.round(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+  };
+  const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const dayAfter = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
 
   const state = { running: false, stop: false, extraDelay: 0, token: null, me: null };
 
+  /* ------------------------------------------------------------------ *
+   *  Timing: a sleep that Stop can interrupt, and that keeps its pace when
+   *  the tab is in the background. Chrome slows ordinary timers in hidden
+   *  tabs to roughly one tick a minute, which would make an overnight run
+   *  crawl, so the sleep runs on a tiny Web Worker timer when allowed.
+   * ------------------------------------------------------------------ */
+  let wake = null, worker = null, tickId = 0;
+  const ticks = new Map();
+
+  function sleep(ms) {
+    return new Promise((resolve) => {
+      let t = null, id = null;
+      const fin = () => {
+        clearTimeout(t);
+        if (id !== null) ticks.delete(id);
+        if (wake === fin) wake = null;
+        resolve();
+      };
+      wake = fin;
+      if (worker) {
+        id = ++tickId;
+        ticks.set(id, fin);
+        worker.postMessage({ id, ms });
+        t = setTimeout(fin, ms + 20000); // safety net in case the worker ever goes quiet
+      } else {
+        t = setTimeout(fin, ms);
+      }
+    });
+  }
+
+  async function setupTimer() {
+    if (worker) return;
+    try {
+      const src = 'onmessage=function(e){var d=e.data;setTimeout(function(){postMessage(d.id)},d.ms)}';
+      const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      w.onmessage = (e) => { const f = ticks.get(e.data); if (f) f(); };
+      w.onerror = () => { if (worker === w) worker = null; };
+      const ok = await new Promise((resolve) => {
+        const id = ++tickId;
+        const t = setTimeout(() => { ticks.delete(id); resolve(false); }, 3000);
+        ticks.set(id, () => { clearTimeout(t); ticks.delete(id); resolve(true); });
+        w.postMessage({ id, ms: 50 });
+      });
+      if (ok) worker = w; else w.terminate();
+    } catch (_) { /* blocked by the browser or Discord's security policy: plain timers it is */ }
+  }
+
+  // Ask the browser not to let the screen/computer go idle while a run is active.
+  let wakeLock = null;
+  async function keepAwake() {
+    try {
+      if (wakeLock) return true;
+      if (!navigator.wakeLock) return false;
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      return true;
+    } catch (_) { return false; }
+  }
+  async function releaseAwake() {
+    try { if (wakeLock) await wakeLock.release(); } catch (_) { /* ignore */ }
+    wakeLock = null;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (state.running && document.visibilityState === 'visible') keepAwake();
+  });
+
+  /* ------------------------------------------------------------------ *
+   *  Session
+   * ------------------------------------------------------------------ */
   function getToken() {
     if (state.token) return state.token;
     let token = null;
@@ -153,18 +234,32 @@
   }
 
   /* ------------------------------------------------------------------ *
-   *  API wrapper with rate-limit handling
+   *  API wrapper: waits out rate limits, retries Discord hiccups and
+   *  network drops, and only gives up on things that retrying can't fix.
    * ------------------------------------------------------------------ */
   async function api(path, opts = {}) {
-    for (let attempt = 0; attempt < 8; attempt++) {
+    let errs = 0, limited = 0;
+    for (;;) {
       if (state.stop) throw new Error('stopped');
-      const res = await fetch(API + path, {
-        ...opts,
-        headers: { Authorization: getToken(), 'Content-Type': 'application/json' },
-      });
+      let res;
+      try {
+        res = await fetch(API + path, {
+          ...opts,
+          headers: { Authorization: getToken(), 'Content-Type': 'application/json' },
+        });
+      } catch (e) {
+        if (++errs > 12) throw new Error('Network keeps failing: ' + e.message);
+        const w = Math.min(3000 * 2 ** (errs - 1), 60000);
+        log(`Network problem (${e.message}). Retrying in ${secs(w)}…`);
+        await sleep(w);
+        continue;
+      }
       if (res.status === 429 || res.status === 202) {
+        if (++limited > 40) throw new Error('Discord keeps rate-limiting this request. Try again later.');
         const j = await res.json().catch(() => ({}));
-        const wait = (j.retry_after || 5) * 1000 + rand(500, 1500);
+        const s = Number(j.retry_after) || Number(res.headers.get('retry-after')) || 5;
+        if (s > 1800) throw new Error(`Discord asked for a ${Math.round(s / 60)}-minute pause. Stopping to be safe, try again later.`);
+        const wait = s * 1000 + rand(500, 1500);
         if (res.status === 429) state.extraDelay = Math.min(state.extraDelay + 400, 5000);
         log(res.status === 429
           ? `Rate limited. Waiting ${(wait / 1000).toFixed(1)}s…`
@@ -172,13 +267,23 @@
         await sleep(wait);
         continue;
       }
+      if (res.status >= 500) {
+        if (++errs > 12) return res;
+        const w = Math.min(3000 * 2 ** (errs - 1), 60000);
+        log(`Discord error (HTTP ${res.status}). Retrying in ${secs(w)}…`);
+        await sleep(w);
+        continue;
+      }
+      if (res.status === 401) {
+        state.token = null;
+        throw new Error('Discord rejected your login token (HTTP 401). Reload Discord and click Start again.');
+      }
       return res;
     }
-    throw new Error('Too many retries');
   }
 
   /* ------------------------------------------------------------------ *
-   *  Core purge logic
+   *  Matching
    * ------------------------------------------------------------------ */
   function buildMatcher(opts) {
     const words = [];
@@ -197,82 +302,183 @@
     };
   }
 
-  async function run(opts) {
-    const ctx = opts.ctx;
+  /* ------------------------------------------------------------------ *
+   *  Core purge logic
+   *
+   *  Paging is done with an ID cursor, not page offsets. Discord's search
+   *  index lags behind deletions: for a while it keeps counting messages
+   *  you just deleted, but returns an empty page for them. The old
+   *  offset-based loop read that empty page as "no more messages" and
+   *  quit after a page or two. Here the search window simply moves past
+   *  everything already handled, so those stale entries are never revisited,
+   *  and an empty page only ends the run when Discord says nothing is left.
+   * ------------------------------------------------------------------ */
+  async function deleteMessage(msg) {
+    const r = await api(`/channels/${msg.channel_id}/messages/${msg.id}`, { method: 'DELETE' });
+    if (r.status === 204) return { result: 'deleted' };
+    if (r.status === 404) return { result: 'gone' };           // already deleted
+    const body = await r.json().catch(() => ({}));
+    return { result: 'failed', status: r.status, code: body.code, why: body.message || '' };
+  }
+
+  // One walk through the date range. Returns how many messages it deleted.
+  async function sweep(opts, matcher, totals) {
+    const { ctx } = opts;
     const speed = SPEEDS[opts.speed];
-    const matcher = buildMatcher(opts);
-    const filterByWords = opts.useKeywords || opts.useVulgar;
-    if (filterByWords && !matcher) { log('No keywords entered.'); return; }
+    const newest = opts.order !== 'oldest';
+    let lo = opts.start ? snow(dayStart(opts.start).getTime()) : null;   // min_id (exclusive)
+    let hi = opts.end ? snow(dayAfter(opts.end).getTime()) : null;       // max_id (exclusive)
+    const base = ctx.isDM ? `/channels/${ctx.channel}/messages/search` : `/guilds/${ctx.guild}/messages/search`;
+    const url = (offset) => {
+      const q = new URLSearchParams({
+        author_id: state.me, sort_by: 'timestamp', sort_order: newest ? 'desc' : 'asc', offset: String(offset),
+      });
+      if (!ctx.isDM) {
+        q.set('include_nsfw', 'true');
+        if (opts.scope === 'channel') q.set('channel_id', ctx.channel);
+      }
+      if (lo !== null) q.set('min_id', lo.toString());
+      if (hi !== null) q.set('max_id', hi.toString());
+      return `${base}?${q}`;
+    };
 
-    const qs = new URLSearchParams({ author_id: state.me, sort_by: 'timestamp', sort_order: 'asc' });
-    if (opts.start) qs.set('min_id', toSnowflake(opts.start.getTime()));
-    if (opts.end) qs.set('max_id', toSnowflake(opts.end.getTime() + 86400000));
-    let base;
-    if (ctx.isDM) {
-      base = `/channels/${ctx.channel}/messages/search`;       // DMs / group DMs
-    } else {
-      base = `/guilds/${ctx.guild}/messages/search`;           // servers always use the guild endpoint
-      if (opts.scope === 'channel') qs.set('channel_id', ctx.channel);
-      else qs.set('include_nsfw', 'true');
-    }
-
-    let skipped = 0, deleted = 0, matched = 0, total = null, sinceBreak = 0;
+    const r = { deleted: 0, cut: false };
+    let hop = 0, stale = 0, searchFails = 0, failStreak = 0, sinceBreak = 0;
 
     while (!state.stop) {
-      qs.set('offset', String(skipped));
-      const res = await api(`${base}?${qs}`);
-      if (!res.ok) { log(`Search failed (HTTP ${res.status}). Stopping.`); break; }
+      const res = await api(url(hop));
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const why = body.message ? `: ${body.message}` : '';
+        if (res.status === 400 && hop > 0) {
+          log('Discord can’t page any deeper through its stale search entries. Will re-check shortly.');
+          r.cut = true;
+          break;
+        }
+        if (res.status === 403 || res.status === 404) throw new Error(`Discord refused the search (HTTP ${res.status}${why}).`);
+        if (++searchFails >= 5) throw new Error(`Search keeps failing (HTTP ${res.status}${why}).`);
+        log(`Search failed (HTTP ${res.status}). Retrying in 60s… (${searchFails}/5)`);
+        await sleep(60000);
+        continue;
+      }
+      searchFails = 0;
       const json = await res.json();
-      if (total === null) { total = json.total_results; log(`Discord reports ${total} of your messages in this range.`); }
+      totals.left = json.total_results ?? 0;
+      if (!totals.announced) {
+        totals.announced = true;
+        log(`Discord reports ${totals.left} of your messages in this range.`);
+      }
 
       const hits = (json.messages || []).map((g) => g.find((m) => m.hit)).filter(Boolean);
-      if (!hits.length) break;
+      if (!hits.length) {
+        if (totals.left <= hop + PAGE) break;                 // nothing beyond this page: the range is done
+        // Discord still lists entries for messages that no longer exist (deleted moments ago).
+        // They come back as empty pages. Hop over them instead of mistaking them for "the end".
+        hop += PAGE;
+        if (++stale === 1 || stale % 20 === 0) log(`Skipping stale search entries (${Math.min(hop, totals.left)}/${totals.left})…`);
+        await sleep(rand(...speed.search) + state.extraDelay);
+        continue;
+      }
+      hop = 0; stale = 0;
 
       for (const msg of hits) {
         if (state.stop) break;
-        const ok =
+        const eligible =
           isDeletableType(msg.type) &&
           !(opts.keepPinned && msg.pinned) &&
-          (!filterByWords || matcher(msg));
-        if (!ok) { skipped++; continue; }
+          !totals.failedIds.has(msg.id) &&
+          (!matcher || matcher(msg));
+        if (!eligible) { totals.skipped++; continue; }
 
-        matched++;
+        totals.matched++;
         const when = new Date(msg.timestamp).toLocaleString();
         const preview = (msg.content || '[attachment/embed]').replace(/\s+/g, ' ').slice(0, 70);
+        if (opts.preview) { log(`WOULD DELETE  ${when}  "${preview}"`); continue; }
 
-        if (opts.preview) {
-          log(`WOULD DELETE  ${when}  "${preview}"`);
-          skipped++; // keeps paging forward without deleting
-          continue;
-        }
-
-        const r = await api(`/channels/${msg.channel_id}/messages/${msg.id}`, { method: 'DELETE' });
-        if (r.status === 204 || r.status === 404) {
-          deleted++;
+        const d = await deleteMessage(msg);
+        if (d.result === 'deleted') {
+          r.deleted++; totals.deleted++; failStreak = 0;
+          if (state.extraDelay > 0) state.extraDelay = Math.max(0, state.extraDelay - 25);
           log(`Deleted  ${when}  "${preview}"`);
+        } else if (d.result === 'gone') {
+          log(`Already gone  ${when}  "${preview}"`);
+          continue;                                            // nothing was really sent, so no need to wait
         } else {
-          skipped++;
-          log(`Could not delete (HTTP ${r.status}): "${preview}"`);
+          totals.failedIds.add(msg.id);
+          totals.failed = totals.failedIds.size;
+          const why = `HTTP ${d.status}${d.why ? ': ' + d.why : ''}`;
+          log(`Could not delete (${why}): "${preview}"`);
+          failStreak = BENIGN_CODES.has(d.code) ? 0 : failStreak + 1;
+          if (failStreak >= 15) throw new Error(`Discord keeps refusing deletions (${why}). Stopping.`);
         }
-        setProgress(opts.preview ? matched : deleted, skipped, total);
+        setProgress(totals);
 
-        sinceBreak++;
-        if (sinceBreak >= speed.breakEvery + rand(-5, 5)) {
+        if (++sinceBreak >= speed.breakEvery + rand(-5, 5)) {
           const b = rand(...speed.breakMs);
-          log(`Taking a ${(b / 1000).toFixed(0)}s break…`);
+          log(`Taking a ${secs(b)} break…`);
           await sleep(b);
           sinceBreak = 0;
         } else {
           await sleep(rand(...speed.del) + state.extraDelay);
         }
       }
-      setProgress(opts.preview ? matched : deleted, skipped, total);
+      if (state.stop) break;
+
+      // Move the search window past everything on this page (deleted, skipped or refused alike).
+      const ids = hits.map((m) => BigInt(m.id));
+      let edge = ids.reduce((a, b) => (newest ? (b < a ? b : a) : (b > a ? b : a)));
+      const prev = newest ? hi : lo;
+      if (prev !== null && (newest ? edge >= prev : edge <= prev)) edge = newest ? prev - 1n : prev + 1n; // always move forward
+      if (newest) hi = edge; else lo = edge;
+
+      setProgress(totals);
       await sleep(rand(...speed.search) + state.extraDelay);
     }
+    return r;
+  }
 
-    log(state.stop ? 'Stopped.' : opts.preview
-      ? `Preview done. ${matched} message(s) would be deleted.`
-      : `Done. Deleted ${deleted} message(s).`);
+  async function run(opts) {
+    const matcher = buildMatcher(opts);
+    if ((opts.useKeywords || opts.useVulgar) && !matcher) { log('No keywords entered.'); return; }
+
+    const totals = {
+      deleted: 0, matched: 0, skipped: 0, failed: 0, failedIds: new Set(), left: null,
+      pass: 1, filter: !!matcher, preview: opts.preview, t0: Date.now(), announced: false,
+    };
+    let error = null, more = false;
+    try {
+      for (let pass = 1; pass <= MAX_PASSES && !state.stop; pass++) {
+        totals.pass = pass;
+        totals.skipped = 0;
+        if (pass > 1) {
+          log(`Waiting ${secs(SETTLE_MS)} for Discord's search index to settle, then double-checking…`);
+          await sleep(SETTLE_MS);
+          if (state.stop) break;
+          log(`── Pass ${pass}: double-checking for anything left ──`);
+        }
+        const r = await sweep(opts, matcher, totals);
+        if (state.stop || opts.preview) break;
+        log(`Pass ${pass} finished: ${r.deleted} deleted.`);
+        if (r.deleted === 0 && !r.cut) break;                  // a clean pass: nothing left to delete
+        more = pass === MAX_PASSES;
+      }
+    } catch (e) {
+      if (e.message !== 'stopped') error = e;
+    }
+
+    const took = fmtDur(Date.now() - totals.t0);
+    setProgress(totals);
+    if (error) {
+      log(`Deleted ${totals.deleted} message(s) in ${took} before the error.`);
+      throw error;
+    }
+    if (state.stop) log(`Stopped. Deleted ${totals.deleted} message(s) in ${took}. Click Start to carry on.`);
+    else if (opts.preview) log(`Preview done. ${totals.matched} message(s) would be deleted.`);
+    else {
+      log(`Done. Deleted ${totals.deleted} message(s) in ${took}.` +
+        (totals.failed ? ` ${totals.failed} could not be deleted (locked/archived threads or missing permissions).` : ''));
+      if (more) log(`Stopped after ${MAX_PASSES} double-check passes. If anything still looks left, click Start again in a few minutes.`);
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -288,8 +494,11 @@
     logEl.scrollTop = logEl.scrollHeight;
     while (logEl.childNodes.length > 400) logEl.firstChild.remove();
   }
-  function setProgress(done, skipped, total) {
-    if (progEl) progEl.textContent = `Deleted/matched: ${done}   Skipped: ${skipped}   Total found: ${total ?? '?'}`;
+  function setProgress(p) {
+    if (!progEl) return;
+    progEl.textContent =
+      `${p.preview ? 'Would delete' : 'Deleted'}: ${p.preview ? p.matched : p.deleted}   Skipped: ${p.skipped}   Failed: ${p.failed}\n` +
+      `${p.filter ? 'Left to scan' : 'Left to delete'}: ${p.left ?? '?'}   Pass ${p.pass}   Elapsed: ${fmtDur(Date.now() - p.t0)}`;
   }
 
   function buildUI() {
@@ -324,7 +533,7 @@
       .pg-btns{display:flex;gap:8px;margin-top:12px}
       .pg-btns button{flex:1;padding:9px;border:none;border-radius:5px;font-weight:600;cursor:pointer;color:#fff}
       #pg-start{background:#da373c}#pg-stop{background:#4e5058}
-      #pg-prog{margin-top:10px;font-size:12px;color:#b5bac1}
+      #pg-prog{margin-top:10px;font-size:12px;color:#b5bac1;white-space:pre-line}
       #pg-log{margin-top:6px;height:150px;overflow:auto;background:#1e1f22;border-radius:5px;padding:6px;
         font:11px/1.35 ui-monospace,monospace;color:#a3a6aa;white-space:pre-wrap}
     `;
@@ -350,6 +559,12 @@
         </div>
         <div class="pg-range"><span id="pg-rangetxt">All time</span><span class="pg-link" id="pg-clear">clear</span></div>
 
+        <label>Delete order</label>
+        <select id="pg-order">
+          <option value="newest" selected>Newest first (default)</option>
+          <option value="oldest">Oldest first</option>
+        </select>
+
         <label>Which messages</label>
         <div class="pg-row"><input type="checkbox" id="pg-usekw"><label for="pg-usekw">Only messages containing my keywords</label></div>
         <textarea id="pg-kw" placeholder="comma separated: word1, word2, phrase here"></textarea>
@@ -374,6 +589,7 @@
         <div class="pg-row" style="margin-top:10px"><input type="checkbox" id="pg-preview" checked><label for="pg-preview">Preview only (don't delete, just list matches)</label></div>
 
         <div class="pg-btns"><button id="pg-start">Start</button><button id="pg-stop">Stop</button></div>
+        <div style="color:#80848e;font-size:11px;margin-top:8px">Running overnight? Keep this tab open in its own window (not minimized) and your computer awake.</div>
         <div id="pg-prog"></div>
         <div id="pg-log"></div>
       </div>`;
@@ -414,7 +630,12 @@
     $('pg-clear').onclick = () => { calState.start = calState.end = null; renderCal(); };
     renderCal();
 
-    $('pg-stop').onclick = () => { state.stop = true; };
+    $('pg-stop').onclick = () => {
+      if (!state.running) return;
+      state.stop = true;
+      log('Stopping…');
+      if (wake) wake();
+    };
     $('pg-start').onclick = onStart;
   }
 
@@ -444,16 +665,21 @@
       : start.getTime() === end.getTime() ? fmt(start) : `${fmt(start)} → ${fmt(end)}`;
   }
 
+  // Deleting for real takes a second click on Start within 10 seconds. (This replaces the old
+  // confirm() pop-up: browsers can silently block repeated pop-ups, which made Start look dead.)
+  let armed = null;
+  const disarm = () => { armed = null; const b = $('pg-start'); if (b) b.textContent = 'Start'; };
+
   async function onStart() {
-    if (state.running) return;
+    if (state.running) { log(state.stop ? 'Still stopping. Try again in a few seconds.' : 'Already running.'); return; }
     const ctx = getContext();
     if (!ctx) { log('Open a server channel or DM first.'); return; }
     if (!getToken()) { log('Could not read your Discord token. Try reloading the page.'); return; }
 
-    const preview = $('pg-preview').checked;
     const opts = {
       ctx,
       scope: $('pg-scope').value,
+      order: $('pg-order').value,
       start: calState.start,
       end: calState.end || calState.start,
       useKeywords: $('pg-usekw').checked,
@@ -463,13 +689,24 @@
       wholeWord: $('pg-whole').checked,
       keepPinned: $('pg-pinned').checked,
       speed: $('pg-speed').value,
-      preview,
+      preview: $('pg-preview').checked,
     };
 
-    if (!preview) {
-      const range = opts.start ? `${fmt(opts.start)} → ${fmt(opts.end)}` : 'ALL TIME';
-      const what = (opts.useKeywords || opts.useVulgar) ? 'matching messages' : 'ALL your messages';
-      if (!confirm(`Permanently delete ${what}\nRange: ${range}\nScope: ${opts.scope === 'guild' && !ctx.isDM ? 'entire server' : 'this channel'}\n\nThis cannot be undone.`)) return;
+    if (!opts.preview) {
+      const sig = JSON.stringify([ctx, opts.scope, opts.order, +(opts.start || 0), +(opts.end || 0),
+        opts.useKeywords, opts.keywords, opts.useVulgar, opts.vulgar, opts.wholeWord, opts.keepPinned, opts.speed]);
+      if (!armed || armed.sig !== sig || Date.now() - armed.at > 10000) {
+        armed = { sig, at: Date.now() };
+        const range = opts.start ? `${fmt(opts.start)} → ${fmt(opts.end)}` : 'ALL TIME';
+        const what = (opts.useKeywords || opts.useVulgar) ? 'matching messages' : 'ALL your messages';
+        const where = ctx.isDM ? 'this DM' : opts.scope === 'guild' ? 'the entire server' : 'this channel';
+        log(`About to permanently delete ${what}. Range: ${range}. Where: ${where}. Order: ${opts.order === 'oldest' ? 'oldest' : 'newest'} first.`);
+        log('Click the button again within 10 seconds to confirm. This cannot be undone.');
+        $('pg-start').textContent = 'Click again to confirm';
+        setTimeout(() => { if (armed && Date.now() - armed.at >= 10000) disarm(); }, 10500);
+        return;
+      }
+      disarm();
     }
 
     state.running = true; state.stop = false; state.extraDelay = 0;
@@ -477,18 +714,22 @@
     $('pg-start').disabled = true;
     try {
       const me = await api('/users/@me');
+      if (!me.ok) throw new Error(`Could not load your account (HTTP ${me.status}).`);
       state.me = (await me.json()).id;
+      await setupTimer();
+      const awake = await keepAwake();
+      log(`Overnight helpers: screen wake-lock ${awake ? 'on' : 'unavailable'}, background-safe timer ${worker ? 'on' : 'unavailable (keep this tab visible)'}.`);
       await run(opts);
     } catch (e) {
-      if (e.message !== 'stopped') log('Error: ' + e.message);
-      else log('Stopped.');
+      if (e.message === 'stopped') log('Stopped.');
+      else log('Error: ' + e.message);
     } finally {
       state.running = false;
       $('pg-start').disabled = false;
+      releaseAwake();
     }
   }
 
-  /* Discord is a SPA that can re-render the body; make sure the button survives. */
-  buildUI();
-  setInterval(() => { if (!document.getElementById('pg-root')) buildUI(); }, 3000);
+  const boot = () => (document.body ? buildUI() : setTimeout(boot, 300));
+  boot();
 })();
